@@ -81,8 +81,7 @@ export class RecognitionService {
     extension: string,
   ): Promise<RecognitionResult> {
     const pdf = await this.reader.toPdf(file, extension);
-    const { blocks, fullText, pageTexts, pageImages } =
-      await this.reader.read(pdf);
+    const { blocks, fullText, pageTexts } = await this.reader.read(pdf);
     if (!blocks.length) {
       throw new RecognitionError('документ не похож на заявку');
     }
@@ -130,12 +129,7 @@ export class RecognitionService {
 
     return {
       orderItems: replaceNonstandard(items),
-      addOrderitems: pageImages?.length
-        ? await this.readPageAdditionalItems(pageImages, items, queue)
-        : buildPhotoAdditionalItems(
-            await this.readAdditionalItems(file, extension, pageTexts),
-            items,
-          ),
+      addOrderitems: await this.readAdditionalItems(file, extension, pageTexts),
       cloud: mergeClouds(perBlock, items),
     };
   }
@@ -172,41 +166,6 @@ export class RecognitionService {
       ),
       cloud: readCloud(candidate.raw),
     };
-  }
-
-  private async readPageAdditionalItems(
-    pages: Buffer[],
-    items: OrderItem[],
-    queue: JobQueue,
-  ): Promise<AdditionalItem[]> {
-    const results = await Promise.all(
-      pages.map((image, index) =>
-        queue.run(async () => {
-          const attempts = [
-            ...Array<string>(PRIMARY_MODEL_ATTEMPTS).fill(
-              this.config.photoModel,
-            ),
-            this.config.fallbackModel,
-          ];
-          for (const [attempt, model] of attempts.entries()) {
-            if (attempt > 0) await sleep(RETRY_DELAY_MS);
-            const raw = await this.llm.extract({
-              model,
-              systemPrompt: this.prompts.get('photo'),
-              userPrompt:
-                'Извлеки только дополнительные материалы с этой страницы по правилам промпта. Верни JSON с массивом addOrderitems; если материалов нет, верни пустой массив. Не добавляй материалы, которых нет на странице.',
-              images: [image],
-            });
-            if (raw && Array.isArray(raw.addOrderitems))
-              return raw.addOrderitems;
-          }
-          throw new RecognitionError(
-            `не удалось прочитать дополнительные материалы на странице ${index + 1}, отправьте заявку ещё раз`,
-          );
-        }),
-      ),
-    );
-    return buildPhotoAdditionalItems(results.flat(), items);
   }
 
   private async readAdditionalItems(

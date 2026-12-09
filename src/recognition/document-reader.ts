@@ -68,17 +68,13 @@ export class DocumentReader {
     this.logger.log(`Тип документа: ${type}, страниц: ${pages.length}`);
 
     if (type === DocumentType.Unknown) {
-      return { blocks: [], fullText, pageTexts, pageImages: [] };
+      return { blocks: [], fullText, pageTexts };
     }
     const blocks =
       type === DocumentType.Image
         ? await this.readPages(pages)
         : await this.readBlocks(pages, type);
-    const pageImages =
-      type === DocumentType.Image
-        ? blocks.map((block) => block.image)
-        : await Promise.all(pages.map((page) => page.render()));
-    return { blocks, fullText, pageTexts, pageImages };
+    return { blocks, fullText, pageTexts };
   }
 
   private async readPages(pages: Page[]): Promise<DocumentBlock[]> {
