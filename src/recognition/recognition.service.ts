@@ -129,7 +129,13 @@ export class RecognitionService {
 
     return {
       orderItems: replaceNonstandard(items),
-      addOrderitems: await this.readAdditionalItems(file, extension, pageTexts),
+      addOrderitems: await this.readAdditionalItems(
+        file,
+        extension,
+        pageTexts,
+        pdf,
+        items,
+      ),
       cloud: mergeClouds(perBlock, items),
     };
   }
@@ -172,16 +178,56 @@ export class RecognitionService {
     file: Buffer,
     extension: string,
     pageTexts: string[],
+    pdf: Buffer,
+    orderItems: OrderItem[],
   ): Promise<AdditionalItem[]> {
     if (extension === '.docx') {
       try {
         const items = await extractAdditionalItemsFromDocx(file);
-        if (items.length) return items;
+        if (items.length) return buildPhotoAdditionalItems(items, orderItems);
       } catch (error) {
         this.logger.warn(`DOCX не разобран: ${String(error)}`);
       }
     }
-    return extractAdditionalItemsFromPages(pageTexts);
+    const localItems = extractAdditionalItemsFromPages(pageTexts);
+    if (localItems.length)
+      return buildPhotoAdditionalItems(localItems, orderItems);
+
+    const pages = await this.reader.renderPages(pdf);
+    const additions: unknown[] = [];
+    for (const [pageIndex, image] of pages.entries()) {
+      const attempts = [
+        ...Array<string>(PRIMARY_MODEL_ATTEMPTS).fill(this.config.photoModel),
+        this.config.fallbackModel,
+      ];
+      let found = false;
+      for (const [index, model] of attempts.entries()) {
+        if (index > 0) await sleep(RETRY_DELAY_MS);
+        let raw: Record<string, unknown> | null;
+        try {
+          raw = await this.llm.extract({
+            model,
+            systemPrompt: this.prompts.get('photo'),
+            userPrompt:
+              'Извлеки только дополнительные материалы со всей страницы (например, подоконники, отливы и комплектующие), не изделия, окна или двери. Верни JSON с массивом addOrderitems, даже если он пуст; укажи name, qu и при наличии thick и width.',
+            images: [image],
+          });
+        } catch (error) {
+          this.logger.warn(`Страница ${pageIndex + 1}: ${String(error)}`);
+          continue;
+        }
+        if (!raw || !Array.isArray(raw.addOrderitems)) continue;
+        additions.push(...raw.addOrderitems);
+        found = true;
+        break;
+      }
+      if (!found) {
+        throw new RecognitionError(
+          `не удалось прочитать дополнительные материалы на странице ${pageIndex + 1}`,
+        );
+      }
+    }
+    return buildPhotoAdditionalItems(additions, orderItems);
   }
 
   private async askUntilValid(

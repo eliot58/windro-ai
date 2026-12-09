@@ -248,6 +248,33 @@ export async function extractAdditionalItemsFromDocx(
   if (!body) return [];
 
   const items: AdditionalItem[] = [];
+  let pendingMaterialsTable = false;
+  for (const node of childrenOf(body, 'w:body')) {
+    if ('w:p' in node) {
+      const text = collectText(childrenOf(node, 'w:p')).trim();
+      if (text.includes(PDF_SECTION)) pendingMaterialsTable = true;
+      else if (text) pendingMaterialsTable = false;
+      continue;
+    }
+    if (!pendingMaterialsTable || !('w:tbl' in node)) continue;
+    pendingMaterialsTable = false;
+    const rows = tableRows(node);
+    const header = rows[0] ?? [];
+    const nameIndex = header.findIndex((value) => /наименование/iu.test(value));
+    const quantityIndex = header.findIndex((value) => /кол\s*-?\s*во/iu.test(value));
+    const sizeIndex = header.findIndex((value) => /размер/iu.test(value));
+    if (nameIndex < 0 || quantityIndex < 0) continue;
+    for (const row of rows.slice(1)) {
+      const name = (row[nameIndex] ?? '').trim();
+      const qu = parseDocxQuantity(row[quantityIndex] ?? '');
+      if (!name || qu === null || qu <= 0) continue;
+      const [thick, width] = parseDocxSize(row[sizeIndex] ?? '');
+      const item: AdditionalItem = { name, color: '', qu };
+      if (thick !== null) item.thick = thick;
+      if (width !== null) item.width = width;
+      items.push(item);
+    }
+  }
   for (const table of childrenOf(body, 'w:body').filter(
     (node) => 'w:tbl' in node,
   )) {

@@ -9,6 +9,7 @@ import { RecognitionError } from './recognition.error';
 import { RecognitionService } from './recognition.service';
 import { DocumentType } from './recognition.types';
 import { parseJsonResponse } from './utils/llm-response.utils';
+import * as additionalItems from './utils/additional-items.utils';
 import {
   buildPhotoAdditionalItems,
   postprocessBlockItems,
@@ -47,6 +48,7 @@ describe('RecognitionService', () => {
   const reader = {
     toPdf: jest.fn().mockResolvedValue(Buffer.from('pdf')),
     read: jest.fn(),
+    renderPages: jest.fn(),
   };
   const service = new RecognitionService(
     reader as unknown as DocumentReader,
@@ -60,7 +62,9 @@ describe('RecognitionService', () => {
   );
 
   beforeEach(() => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+    reader.toPdf.mockResolvedValue(Buffer.from('pdf'));
+    reader.renderPages.mockResolvedValue([]);
     reader.read.mockResolvedValue({
       blocks: [BLOCK],
       fullText: '',
@@ -176,6 +180,110 @@ describe('RecognitionService', () => {
     reader.read.mockResolvedValue({ blocks: [], fullText: '', pageTexts: [] });
 
     await expect(service.recognize(DOCUMENT)).rejects.toThrow(RecognitionError);
+  });
+
+  it('prioritizes and normalizes local additions without rendering pages', async () => {
+    jest
+      .spyOn(additionalItems, 'extractAdditionalItemsFromPages')
+      .mockReturnValue([
+        { name: 'Подоконник', qu: 2, thick: 300, width: 1500 },
+      ]);
+    extract.mockResolvedValue({
+      orderItems: [{ ...VALID_ITEM, colorIn: 'W', colorOut: 'R' }],
+    });
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toEqual([
+      {
+        name: 'Подоконник',
+        qu: 2,
+        thick: 1500,
+        width: 300,
+        colorIn: 'W',
+        colorOut: 'R',
+      },
+    ]);
+    expect(reader.renderPages).not.toHaveBeenCalled();
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads additions from every full page and accepts empty arrays', async () => {
+    const pages = [Buffer.from('page1'), Buffer.from('page2')];
+    reader.renderPages.mockResolvedValue(pages);
+    extract.mockImplementation(
+      ({ model, images }: { model: string; images: Buffer[] }) => {
+        if (model === 'doc-model')
+          return Promise.resolve({ orderItems: [VALID_ITEM] });
+        return Promise.resolve({
+          addOrderitems:
+            images[0] === pages[0] ? [{ name: 'Отлив', qu: 1 }] : [],
+        });
+      },
+    );
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toEqual([
+      { name: 'Отлив', qu: 1, colorIn: 'W', colorOut: 'W' },
+    ]);
+    expect(extract).toHaveBeenCalledTimes(3);
+    expect(extract.mock.calls[1][0]).toMatchObject({
+      model: 'photo-model',
+      images: [pages[0]],
+    });
+    expect(extract.mock.calls[2][0]).toMatchObject({
+      model: 'photo-model',
+      images: [pages[1]],
+    });
+    expect(
+      (extract.mock.calls[1][0] as { userPrompt: string }).userPrompt,
+    ).toContain('дополнитель');
+  });
+
+  it('prefers DOCX additions over page text and model extraction', async () => {
+    jest
+      .spyOn(additionalItems, 'extractAdditionalItemsFromDocx')
+      .mockResolvedValue([{ name: 'Отлив', qu: 1 }]);
+    const pageExtractor = jest.spyOn(
+      additionalItems,
+      'extractAdditionalItemsFromPages',
+    );
+    extract.mockResolvedValue({ orderItems: [VALID_ITEM] });
+
+    const result = await service.recognize({ ...DOCUMENT, extension: '.docx' });
+
+    expect(result.addOrderitems).toEqual([
+      { name: 'Отлив', qu: 1, colorIn: 'W', colorOut: 'W' },
+    ]);
+    expect(pageExtractor).not.toHaveBeenCalled();
+    expect(reader.renderPages).not.toHaveBeenCalled();
+  });
+
+  it('uses the fallback model after unsuccessful page attempts', async () => {
+    reader.renderPages.mockResolvedValue([Buffer.from('page')]);
+    extract
+      .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce({ addOrderitems: [{ name: 'Отлив', qu: 1 }] });
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toHaveLength(1);
+    expect(extract.mock.calls[4][0]).toMatchObject({ model: 'fallback-model' });
+  });
+
+  it('retries malformed additions and fails if the fallback cannot read a page', async () => {
+    reader.renderPages.mockResolvedValue([Buffer.from('page')]);
+    extract
+      .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
+      .mockResolvedValue({ orderItems: [] });
+
+    await expect(service.recognize(DOCUMENT)).rejects.toThrow(RecognitionError);
+    expect(extract).toHaveBeenCalledTimes(5);
+    expect(extract.mock.calls[4][0]).toMatchObject({ model: 'fallback-model' });
   });
 });
 

@@ -77,6 +77,16 @@ export class DocumentReader {
     return { blocks, fullText, pageTexts };
   }
 
+  async renderPages(pdf: Buffer): Promise<Buffer[]> {
+    const mupdf = await loadMupdf();
+    const document = mupdf.Document.openDocument(pdf, 'application/pdf');
+    const images: Buffer[] = [];
+    for (let i = 0; i < document.countPages(); i++) {
+      images.push(await new Page(mupdf, document.loadPage(i)).render());
+    }
+    return images;
+  }
+
   private async readPages(pages: Page[]): Promise<DocumentBlock[]> {
     const blocks: DocumentBlock[] = [];
     for (const [index, page] of pages.entries()) {
