@@ -5,7 +5,6 @@ import {
   COLOR,
   COLUMN_HEADERS,
   COST,
-  DOCX_SECTION,
   PAGE_FOOTER,
   PDF_SECTION,
   QUANTITY,
@@ -16,22 +15,90 @@ import { AdditionalItem, XmlNode } from '../recognition.types';
 
 const toInt = (value: string) => Number(value.replace(/\s/g, ''));
 
-function tableText(pageText: string): string | null {
-  const start = pageText.indexOf(PDF_SECTION);
-  if (start < 0) return null;
-  const afterHeader = pageText.slice(start + PDF_SECTION.length);
+const SECTION_END = new RegExp(
+  '^\\s*(?:' +
+    [
+    'ИТОГО',
+    'Работы',
+    'Условия',
+    'Комплектующие(?:\\s+изделий)?',
+    'Комплектация\\s+заказа',
+    'Дополнительная\\s+продукция',
+    ].join('|') +
+    ')(?![\\p{L}\\p{N}_])',
+  'imu',
+);
 
-  const cost = afterHeader.indexOf('Стоимость');
-  if (cost < 0) return null;
-  const newline = afterHeader.indexOf('\n', cost);
-  if (newline < 0) return null;
+const TABLE_HEADER = /наименование|кол\s*-?\s*во/iu;
+const TABLE_DETAILS_HEADER = /размер|стоимость/iu;
 
-  let table = afterHeader.slice(newline + 1);
-  for (const marker of ['ИТОГО:', 'Работы', 'Условия']) {
-    const index = table.indexOf(marker);
-    if (index >= 0) table = table.slice(0, index);
+function sectionEndIndex(text: string): number {
+  return SECTION_END.exec(text)?.index ?? -1;
+}
+
+function getMaterialsSectionTexts(pageTexts: string[]): string[] {
+  const startPage = pageTexts.findIndex((text) => text.includes(PDF_SECTION));
+  if (startPage < 0) return [];
+
+  const sections: string[] = [];
+  for (let pageIndex = startPage; pageIndex < pageTexts.length; pageIndex++) {
+    const text = pageTexts[pageIndex];
+    if (
+      pageIndex > startPage &&
+      text.trim() &&
+      !(TABLE_HEADER.test(text) && TABLE_DETAILS_HEADER.test(text)) &&
+      sectionEndIndex(text) < 0
+    ) {
+      break;
+    }
+    const start =
+      pageIndex === startPage
+        ? text.indexOf(PDF_SECTION) + PDF_SECTION.length
+        : 0;
+    const remaining = text.slice(start);
+    const end = sectionEndIndex(remaining);
+    sections.push(end < 0 ? remaining : remaining.slice(0, end));
+    if (end >= 0) break;
   }
-  return table.trim();
+  return sections;
+}
+
+export function getAdditionalItemsPageIndexes(pageTexts: string[]): number[] {
+  if (pageTexts.every((text) => !text.trim())) {
+    return pageTexts.map((_, index) => index);
+  }
+
+  const startPage = pageTexts.findIndex((text) => text.includes(PDF_SECTION));
+  if (startPage < 0) {
+    return pageTexts.flatMap((text, index) =>
+      text.trim() ? [] : [index],
+    );
+  }
+
+  const indexes = [startPage];
+  const sectionClosed = sectionEndIndex(
+    pageTexts[startPage].slice(
+      pageTexts[startPage].indexOf(PDF_SECTION) + PDF_SECTION.length,
+    ),
+  ) >= 0;
+  for (
+    let pageIndex = startPage + 1;
+    !sectionClosed && pageIndex < pageTexts.length;
+    pageIndex++
+  ) {
+    const text = pageTexts[pageIndex];
+    if (!text.trim()) {
+      indexes.push(pageIndex);
+      continue;
+    }
+    if (sectionEndIndex(text) >= 0) break;
+    if (TABLE_HEADER.test(text) && TABLE_DETAILS_HEADER.test(text)) {
+      indexes.push(pageIndex);
+      continue;
+    }
+    break;
+  }
+  return indexes;
 }
 
 function buildItem(
@@ -133,11 +200,8 @@ function parseTable(text: string): AdditionalItem[] {
 export function extractAdditionalItemsFromPages(
   pageTexts: string[],
 ): AdditionalItem[] {
-  const tables = pageTexts
-    .filter((text) => text.includes(PDF_SECTION))
-    .map(tableText)
-    .filter((table): table is string => !!table);
-  return tables.length ? parseTable(tables.join('\n')) : [];
+  const sectionTexts = getMaterialsSectionTexts(pageTexts);
+  return sectionTexts.length ? parseTable(sectionTexts.join('\n')) : [];
 }
 
 const childrenOf = (node: XmlNode, tag: string): XmlNode[] =>
@@ -221,13 +285,6 @@ function parseDocxSize(raw: string): [number | null, number | null] {
   return single ? [toInt(single[1]), null] : [null, null];
 }
 
-function parseDocxName(text: string): [string, string] {
-  const match = /\(([^)]+)\)\s*$/u.exec(text);
-  return match
-    ? [text.slice(0, match.index).trim(), match[1].trim()]
-    : [text.trim(), ''];
-}
-
 export async function extractAdditionalItemsFromDocx(
   file: Buffer,
 ): Promise<AdditionalItem[]> {
@@ -265,58 +322,12 @@ export async function extractAdditionalItemsFromDocx(
     const sizeIndex = header.findIndex((value) => /размер/iu.test(value));
     if (nameIndex < 0 || quantityIndex < 0) continue;
     for (const row of rows.slice(1)) {
+      if (sectionEndIndex(row.join(' ')) >= 0) break;
       const name = (row[nameIndex] ?? '').trim();
       const qu = parseDocxQuantity(row[quantityIndex] ?? '');
       if (!name || qu === null || qu <= 0) continue;
       const [thick, width] = parseDocxSize(row[sizeIndex] ?? '');
       const item: AdditionalItem = { name, color: '', qu };
-      if (thick !== null) item.thick = thick;
-      if (width !== null) item.width = width;
-      items.push(item);
-    }
-  }
-  for (const table of childrenOf(body, 'w:body').filter(
-    (node) => 'w:tbl' in node,
-  )) {
-    let inSection = false;
-    let skipHeader = false;
-
-    for (const row of tableRows(table)) {
-      if (row.length < 20) continue;
-      const first = row[0].trim();
-      const second = row[1].trim();
-
-      if (first.includes(DOCX_SECTION)) {
-        inSection = true;
-        skipHeader = true;
-        continue;
-      }
-      if (!inSection) continue;
-
-      if (skipHeader) {
-        skipHeader = false;
-        if (
-          first === '№' ||
-          (first === '' && ['Артикул', ''].includes(second))
-        ) {
-          continue;
-        }
-      }
-      if (
-        ['Стр:', 'Счет №', 'Бланк', 'ИТОГО'].some((m) => first.includes(m)) ||
-        ['Стр:', 'Счет №', 'Бланк'].some((m) => second.includes(m))
-      ) {
-        inSection = false;
-        continue;
-      }
-      if (!/^\d+(\.\d+)?$/u.test(first)) continue;
-
-      const [name, color] = parseDocxName(row[3].trim() || second);
-      const quantity = parseDocxQuantity(row[19]);
-      if (!name || quantity === null) continue;
-
-      const [thick, width] = parseDocxSize(row[9]);
-      const item: AdditionalItem = { name, color, qu: quantity };
       if (thick !== null) item.thick = thick;
       if (width !== null) item.width = width;
       items.push(item);

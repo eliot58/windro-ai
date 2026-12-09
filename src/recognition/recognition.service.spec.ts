@@ -210,6 +210,11 @@ describe('RecognitionService', () => {
 
   it('reads additions from every full page and accepts empty arrays', async () => {
     const pages = [Buffer.from('page1'), Buffer.from('page2')];
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: ['', ''],
+    });
     reader.renderPages.mockResolvedValue(pages);
     extract.mockImplementation(
       ({ model, images }: { model: string; images: Buffer[] }) => {
@@ -238,7 +243,93 @@ describe('RecognitionService', () => {
     });
     expect(
       (extract.mock.calls[1][0] as { userPrompt: string }).userPrompt,
-    ).toContain('дополнитель');
+    ).toContain('только строки раздела');
+    expect(
+      (extract.mock.calls[1][0] as { systemPrompt: string }).systemPrompt,
+    ).toContain('Дополнительные изделия и материалы');
+  });
+
+  it('limits text-document fallback to the target section and table continuation', async () => {
+    const pages = [
+      Buffer.from('before'),
+      Buffer.from('target-section'),
+      Buffer.from('continuation'),
+      Buffer.from('other-section'),
+    ];
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [
+        'Сведения об изделиях',
+        'Дополнительные изделия и материалы',
+        'Наименование | Кол-во | Размер, мм | Стоимость',
+        'Комплектующие изделий\nНаименование | Кол-во | Размер, мм | Стоимость',
+      ],
+    });
+    reader.renderPages.mockResolvedValue(pages);
+    extract.mockImplementation(({ model }: { model: string }) =>
+      Promise.resolve(
+        model === 'doc-model'
+          ? { orderItems: [VALID_ITEM] }
+          : { addOrderitems: [{ name: 'Профиль', qu: 1 }] },
+      ),
+    );
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toHaveLength(2);
+    expect(extract.mock.calls[1][0]).toMatchObject({ images: [pages[1]] });
+    expect(extract.mock.calls[2][0]).toMatchObject({ images: [pages[2]] });
+    expect(
+      (extract.mock.calls[1][0] as { systemPrompt: string }).systemPrompt,
+    ).toContain('Не включай изделия');
+  });
+
+  it('does not use page extraction for text pages without the target section', async () => {
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: ['Комплектующие изделий\nНаименование | Кол-во | Размер'],
+    });
+    reader.renderPages.mockResolvedValue([Buffer.from('page')]);
+    extract.mockResolvedValue({ orderItems: [VALID_ITEM] });
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toEqual([]);
+    expect(reader.renderPages).not.toHaveBeenCalled();
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not run the additions extraction for unsupported document formats', async () => {
+    extract.mockResolvedValue({ orderItems: [VALID_ITEM] });
+
+    const result = await service.recognize({ ...DOCUMENT, extension: '.odt' });
+
+    expect(result.addOrderitems).toEqual([]);
+    expect(reader.renderPages).not.toHaveBeenCalled();
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the PDF page path for DOC files converted to PDF', async () => {
+    const page = Buffer.from('converted-doc-page');
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [''],
+    });
+    reader.renderPages.mockResolvedValue([page]);
+    extract
+      .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
+      .mockResolvedValueOnce({ addOrderitems: [{ name: 'Отлив', qu: 1 }] });
+
+    const result = await service.recognize({ ...DOCUMENT, extension: '.doc' });
+
+    expect(result.addOrderitems).toEqual([
+      { name: 'Отлив', qu: 1, colorIn: 'W', colorOut: 'W' },
+    ]);
+    expect(reader.toPdf).toHaveBeenCalledWith(DOCUMENT.content, '.doc');
+    expect(extract.mock.calls[1][0]).toMatchObject({ images: [page] });
   });
 
   it('prefers DOCX additions over page text and model extraction', async () => {
@@ -261,6 +352,11 @@ describe('RecognitionService', () => {
   });
 
   it('uses the fallback model after unsuccessful page attempts', async () => {
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [''],
+    });
     reader.renderPages.mockResolvedValue([Buffer.from('page')]);
     extract
       .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
@@ -276,6 +372,11 @@ describe('RecognitionService', () => {
   });
 
   it('retries malformed additions and fails if the fallback cannot read a page', async () => {
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [''],
+    });
     reader.renderPages.mockResolvedValue([Buffer.from('page')]);
     extract
       .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })

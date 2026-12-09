@@ -15,6 +15,7 @@ import {
   PRIMARY_MODEL_ATTEMPTS,
   RETRY_DELAY_MS,
 } from './constants/recognition.constants';
+import { PDF_SECTION } from './constants/additional-items.constants';
 import { DocumentReader } from './document-reader';
 import { HandwrittenOpeningsService } from './handwritten-openings.service';
 import { LlmClient } from './llm.client';
@@ -33,6 +34,7 @@ import {
 import {
   extractAdditionalItemsFromDocx,
   extractAdditionalItemsFromPages,
+  getAdditionalItemsPageIndexes,
 } from './utils/additional-items.utils';
 import { parseMosquitoNets } from './utils/mosquito-net.utils';
 import {
@@ -52,6 +54,16 @@ import {
   sanitizeOrderItems,
   validateOrderItems,
 } from './utils/order-validator.utils';
+
+const DOCUMENT_ADDITIONAL_ITEMS_SYSTEM_PROMPT = [
+  `Ты извлекаешь материалы только из раздела «${PDF_SECTION}».`,
+  'Верни только валидный JSON вида {"addOrderitems":[{"name":"...","qu":1,"thick":123,"width":45}]}.',
+  'Используй только поля name, qu, thick, width, colorIn, colorOut.',
+  'Включай только строки таблицы, которые визуально относятся к указанному разделу, до следующего заголовка или итогов.',
+  'Не включай изделия, комплектующие, продукцию из других разделов, материалы из описания изделий или рукописных примечаний.',
+  'Если нужного раздела на странице нет и это не его очевидное продолжение, верни {"addOrderitems":[]}.',
+  'Не додумывай отсутствующие строки.',
+].join('\n');
 
 @Injectable()
 export class RecognitionService {
@@ -181,21 +193,38 @@ export class RecognitionService {
     pdf: Buffer,
     orderItems: OrderItem[],
   ): Promise<AdditionalItem[]> {
-    if (extension === '.docx') {
+    const normalizedExtension = extension.toLowerCase();
+    if (!['.pdf', '.doc', '.docx'].includes(normalizedExtension)) {
+      return [];
+    }
+
+    if (normalizedExtension === '.docx') {
       try {
         const items = await extractAdditionalItemsFromDocx(file);
-        if (items.length) return buildPhotoAdditionalItems(items, orderItems);
+        if (items.length) {
+          return buildPhotoAdditionalItems(items, orderItems);
+        }
       } catch (error) {
         this.logger.warn(`DOCX не разобран: ${String(error)}`);
       }
     }
     const localItems = extractAdditionalItemsFromPages(pageTexts);
-    if (localItems.length)
+    if (localItems.length) {
       return buildPhotoAdditionalItems(localItems, orderItems);
+    }
+
+    const pageIndexes = getAdditionalItemsPageIndexes(pageTexts);
+    if (!pageIndexes.length) return [];
 
     const pages = await this.reader.renderPages(pdf);
     const additions: unknown[] = [];
-    for (const [pageIndex, image] of pages.entries()) {
+    for (const pageIndex of pageIndexes) {
+      const image = pages[pageIndex];
+      if (!image) {
+        throw new RecognitionError(
+          `не удалось открыть страницу ${pageIndex + 1} для чтения дополнительных материалов`,
+        );
+      }
       const attempts = [
         ...Array<string>(PRIMARY_MODEL_ATTEMPTS).fill(this.config.photoModel),
         this.config.fallbackModel,
@@ -207,9 +236,12 @@ export class RecognitionService {
         try {
           raw = await this.llm.extract({
             model,
-            systemPrompt: this.prompts.get('photo'),
-            userPrompt:
-              'Извлеки только дополнительные материалы со всей страницы (например, подоконники, отливы и комплектующие), не изделия, окна или двери. Верни JSON с массивом addOrderitems, даже если он пуст; укажи name, qu и при наличии thick и width.',
+            systemPrompt: DOCUMENT_ADDITIONAL_ITEMS_SYSTEM_PROMPT,
+            userPrompt: [
+              `Найди на изображении только строки раздела «${PDF_SECTION}».`,
+              'Не считай строки из соседних разделов, даже если это комплектующие или доп. продукция.',
+              'Если раздел не виден и страница не является очевидным продолжением его таблицы, верни пустой addOrderitems.',
+            ].join(' '),
             images: [image],
           });
         } catch (error) {
@@ -217,7 +249,7 @@ export class RecognitionService {
           continue;
         }
         if (!raw || !Array.isArray(raw.addOrderitems)) continue;
-        additions.push(...raw.addOrderitems);
+        additions.push(...(raw.addOrderitems as unknown[]));
         found = true;
         break;
       }

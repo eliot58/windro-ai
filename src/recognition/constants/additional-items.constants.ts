@@ -1,7 +1,5 @@
 export const PDF_SECTION = 'Дополнительные изделия и материалы';
 
-export const DOCX_SECTION = 'Дополнительная продукция к заказу';
-
 const WORD = '[\\p{L}\\p{N}_]';
 
 export const COLOR = new RegExp(
