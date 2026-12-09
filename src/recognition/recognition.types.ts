@@ -95,6 +95,7 @@ export interface ReadDocument {
   blocks: DocumentBlock[];
   fullText: string;
   pageTexts: string[];
+  pageImages: Buffer[];
 }
 
 export interface Candidate {

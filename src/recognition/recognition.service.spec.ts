@@ -79,6 +79,72 @@ describe('RecognitionService', () => {
     expect(extract).toHaveBeenCalledTimes(1);
   });
 
+  it('recognizes document additions from full pages in the photo format', async () => {
+    const page = Buffer.from('page');
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [],
+      pageImages: [page],
+    });
+    extract
+      .mockResolvedValueOnce({
+        orderItems: [{ ...VALID_ITEM, colorIn: 'W', colorOut: 'дуб' }],
+      })
+      .mockResolvedValueOnce({
+        addOrderitems: [{ name: 'Подоконник', qu: 2, thick: 300, width: 1500 }],
+      });
+
+    const result = await service.recognize(DOCUMENT);
+
+    expect(result.addOrderitems).toEqual([
+      {
+        name: 'Подоконник',
+        qu: 2,
+        thick: 1500,
+        width: 300,
+        colorIn: 'W',
+        colorOut: 'дуб',
+      },
+    ]);
+    expect(extract.mock.calls[1][0]).toMatchObject({
+      model: 'photo-model',
+      images: [page],
+    });
+  });
+
+  it('collects additions from each page, including empty pages', async () => {
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [],
+      pageImages: [Buffer.from('page1'), Buffer.from('page2')],
+    });
+    extract
+      .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
+      .mockResolvedValueOnce({ addOrderitems: [] })
+      .mockResolvedValueOnce({ addOrderitems: [{ name: 'Пена', qu: 1 }] });
+
+    const result = await service.recognize(DOCUMENT);
+    expect(result.addOrderitems).toEqual([
+      { name: 'Пена', qu: 1, colorIn: 'W', colorOut: 'W' },
+    ]);
+  });
+
+  it('reports an error if a page of additions cannot be read', async () => {
+    reader.read.mockResolvedValue({
+      blocks: [BLOCK],
+      fullText: '',
+      pageTexts: [],
+      pageImages: [Buffer.from('page')],
+    });
+    extract
+      .mockResolvedValueOnce({ orderItems: [VALID_ITEM] })
+      .mockResolvedValue(null);
+    await expect(service.recognize(DOCUMENT)).rejects.toThrow('странице 1');
+    expect(extract).toHaveBeenCalledTimes(5);
+  });
+
   it('retries and sends validation errors back to the model', async () => {
     extract
       .mockResolvedValueOnce({ orderItems: [{ ...VALID_ITEM, width: 0 }] })
