@@ -228,6 +228,84 @@ function parseDocxName(text: string): [string, string] {
     : [text.trim(), ''];
 }
 
+const WHITE = /^(?:белый|белая|белая основа|white)$/iu;
+const NO_COLOR =
+  /подоконник|откос|f-?профиль|п-?профиль|козыр|фартук|брус|заглушк|пена|герметик|анкер|саморез|ручк/iu;
+
+function materialColor(raw: string): string {
+  const color = raw.trim();
+  return !color || WHITE.test(color) ? 'W' : color;
+}
+
+export function parseMaterialName(raw: string): {
+  name: string;
+  colorIn?: string;
+  colorOut?: string;
+} {
+  const text = raw
+    .replace(/\s*Комплект\s*:.*$/su, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const withoutCode = text.replace(/^\S*\d\S*\s+(?=\p{L})/u, '');
+  const bracket = withoutCode.lastIndexOf('(');
+  if (bracket < 0) return { name: withoutCode };
+
+  const name = withoutCode.slice(0, bracket).trim();
+  const after = withoutCode.slice(withoutCode.indexOf(')', bracket) + 1);
+  const colors = after
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!colors.length || NO_COLOR.test(name)) return { name };
+  return {
+    name,
+    colorIn: materialColor(colors[0]),
+    colorOut: materialColor(colors[1] ?? colors[0]),
+  };
+}
+
+function parseMaterialsTables(nodes: XmlNode[]): AdditionalItem[] {
+  const items: AdditionalItem[] = [];
+  let afterHeading = false;
+  for (const node of nodes) {
+    if ('w:p' in node) {
+      const text = collectText(childrenOf(node, 'w:p')).trim();
+      if (text) afterHeading = text.includes(PDF_SECTION);
+      continue;
+    }
+    if (!afterHeading || !('w:tbl' in node)) continue;
+    afterHeading = false;
+
+    const [header = [], ...rows] = tableRows(node);
+    const column = (pattern: RegExp) =>
+      header.findIndex((title) => pattern.test(title));
+    const nameColumn = column(/наименование/iu);
+    const quantityColumn = column(/кол\s*-?\s*во/iu);
+    const sizeColumn = column(/размер/iu);
+    if (nameColumn < 0 || quantityColumn < 0) continue;
+
+    for (const row of rows) {
+      const raw = (row[nameColumn] ?? '').trim();
+      const qu = parseDocxQuantity(row[quantityColumn] ?? '');
+      if (!raw || !qu) continue;
+      const { name, colorIn, colorOut } = parseMaterialName(raw);
+      if (!name || /^армирован/iu.test(name)) continue;
+
+      const [thick, width] =
+        sizeColumn < 0 ? [null, null] : parseDocxSize(row[sizeColumn] ?? '');
+      items.push({
+        name,
+        qu,
+        ...(thick !== null && { thick }),
+        ...(width !== null && { width }),
+        ...(colorIn && { colorIn }),
+        ...(colorOut && { colorOut }),
+      });
+    }
+  }
+  return items;
+}
+
 export async function extractAdditionalItemsFromDocx(
   file: Buffer,
 ): Promise<AdditionalItem[]> {
@@ -247,10 +325,12 @@ export async function extractAdditionalItemsFromDocx(
     : undefined;
   if (!body) return [];
 
+  const nodes = childrenOf(body, 'w:body');
+  const materials = parseMaterialsTables(nodes);
+  if (materials.length) return materials;
+
   const items: AdditionalItem[] = [];
-  for (const table of childrenOf(body, 'w:body').filter(
-    (node) => 'w:tbl' in node,
-  )) {
+  for (const table of nodes.filter((node) => 'w:tbl' in node)) {
     let inSection = false;
     let skipHeader = false;
 
